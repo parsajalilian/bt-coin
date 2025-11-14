@@ -1,9 +1,9 @@
 # TOKEN = "8432958693:AAEAFS0EeeVQYMNr7gCTwqaXbZzs4WlrQA8"  # توکن خود را اینجا بگذارید
 # CHAT_ID = 1902352204  # آی‌دی عددی چت خود را اینجا بگذارید
 
-import ccxt # <--- جایگزگزین requests
+import ccxt
 import pandas as pd
-import pandas_ta as ta
+# import pandas_ta as ta # <-- دیگر نیازی به این پکیج نیست
 from telegram import Update, Bot
 from telegram.ext import Application, CommandHandler, ContextTypes
 from datetime import datetime
@@ -17,7 +17,7 @@ TOKEN = "8432958693:AAEAFS0EeeVQYMNr7gCTwqaXbZzs4WlrQA8"  # توکن خود را
 CHAT_ID = 1902352204  # آی‌دی عددی چت خود را اینجا بگذارید
 
 # ------------------------------------------------------------------
-# 2. THE MAIN DATA FUNCTION (CCXT VERSION)
+# 2. THE MAIN DATA FUNCTION (CCXT + PURE PANDAS)
 # ------------------------------------------------------------------
 def get_coinex_data(spot_market, futures_market):
     try:
@@ -32,7 +32,6 @@ def get_coinex_data(spot_market, futures_market):
         })
 
         # --- Part 1: K-line (Candles) ---
-        # ccxt به طور خودکار پارامترهای صحیح را ارسال می‌کند
         ohlcv = exchange_spot.fetch_ohlcv(spot_market, '1h', limit=100)
         
         if not ohlcv or len(ohlcv) < 50:
@@ -41,15 +40,32 @@ def get_coinex_data(spot_market, futures_market):
         # ستون‌های ccxt: time, open, high, low, close, volume
         df = pd.DataFrame(ohlcv, columns=['time', 'open', 'high', 'low', 'close', 'volume'])
         
-        # ccxt از قبل دیتای تمیز می‌دهد و نیازی به پاکسازی (ffill/dropna) ندارد
+        # --- Indicator Calculation (Pure Pandas) ---
+
+        # EMA 7 and 30
+        df['EMA_7'] = df['close'].ewm(span=7, adjust=False).mean()
+        df['EMA_30'] = df['close'].ewm(span=30, adjust=False).mean()
+
+        # RSI 14
+        delta = df['close'].diff()
+        gain = delta.where(delta > 0, 0)
+        loss = -delta.where(delta < 0, 0)
         
-        # --- Indicator Calculation ---
-        df.ta.ema(length=7, append=True)
-        df.ta.ema(length=30, append=True)
-        df.ta.rsi(length=14, append=True)
-        macd_data = df.ta.macd(fast=12, slow=26, signal=9)
+        avg_gain = gain.ewm(span=14, adjust=False).mean()
+        avg_loss = loss.ewm(span=14, adjust=False).mean()
         
-        df = pd.concat([df, macd_data], axis=1)
+        rs = avg_gain / avg_loss
+        df['RSI_14'] = 100 - (100 / (1 + rs))
+
+        # MACD (12, 26, 9)
+        ema_fast = df['close'].ewm(span=12, adjust=False).mean()
+        ema_slow = df['close'].ewm(span=26, adjust=False).mean()
+        
+        df['MACD_12_26_9'] = ema_fast - ema_slow
+        df['MACDs_12_26_9'] = df['MACD_12_26_9'].ewm(span=9, adjust=False).mean()
+        df['MACDh_12_26_9'] = df['MACD_12_26_9'] - df['MACDs_12_26_9']
+        
+        # ----------------------------------------------------
 
         # --- Read Data from the LAST COMPLETED candle (iloc[-2]) ---
         target_index = -2
@@ -77,11 +93,8 @@ def get_coinex_data(spot_market, futures_market):
         results['Depth_Asks'] = sum([ask[1] for ask in top_asks])
 
         # --- Part 3: Open Interest (OI) ---
-        # ما از fetch_ticker در مارکت فیوچرز استفاده می‌کنیم
         ticker_data = exchange_futures.fetch_ticker(futures_market)
         
-        # ccxt داده‌های OI را در فیلد 'info' (داده خام API) یا فیلدهای استاندارد قرار می‌دهد
-        # ما دنبال 'value' (ارزش دلاری OI) می‌گردیم
         if 'info' in ticker_data and 'value' in ticker_data['info']:
             results['OI'] = float(ticker_data['info']['value'])
         elif 'openInterestValue' in ticker_data:
@@ -124,10 +137,8 @@ async def get_data_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     candle_date = dt_object.strftime("%Y-%m-%d")
     candle_time = dt_object.strftime("%H:%M:%S")
 
-    # شما در کد خودتان این را به -1 تغییر داده بودید. من هم همان را نگه می‌دارم.
-    # اگر کندل "بسته شده" را می‌خواهید، این را به "Last Completed 1H Candle"
-    # و target_index را در تابع بالا به -2 تغییر دهید.
-    message = f"📊 **{SPOT_MARKET} Analysis (Current 1H Candle)**\n\n" 
+    # ما از iloc[-2] استفاده می‌کنیم (آخرین کندل *بسته شده*)
+    message = f"📊 **{SPOT_MARKET} Analysis (Last Completed 1H Candle)**\n\n" 
     
     message += f"**Candle Info:**\n"
     message += f"    *Date (UTC):* `{candle_date}`\n"
@@ -164,6 +175,7 @@ async def get_data_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(message, parse_mode='Markdown')
 
+# --- (FIXED: تابع شما دو بار تعریف شده بود، من دومی را حذف کردم) ---
 async def send_hourly_update(context: ContextTypes.DEFAULT_TYPE):
     print(f"Running hourly update at {datetime.now()}...")
     data = get_coinex_data(SPOT_MARKET, FUTURES_MARKET)
@@ -171,31 +183,8 @@ async def send_hourly_update(context: ContextTypes.DEFAULT_TYPE):
     if "error" in data:
         message = f"❌ Error in hourly update: {data['error']}"
     else:
-        # --- Time Conversion (FIXED) ---
         # استفاده از utcfromtimestamp برای نمایش صحیح UTC
         dt_object = datetime.utcfromtimestamp(data['Time_ms'] / 1000)
-        candle_time = dt_object.strftime("%H:%M") 
-        
-        message = f"📊 **Hourly Update {SPOT_MARKET} ({candle_time} UTC)**\n\n"
-        message += f"**Price:** `${data['Close']:,.2f}`\n"
-        message += f"**Volume:** `{data['Volume']:,.2f}`\n"
-        message += f"*EMA 7:* `{data['EMA7']:,.2f}` | *EMA 30:* `{data['EMA30']:,.2f}`\n"
-        message += f"**RSI 14:** `{data['RSI']:.2f}`\n"
-        
-        if isinstance(data.get('OI'), (int, float)):
-            message += f"**OI:** `${data['OI']:,.0f}`\n"
-        else:
-            message += f"**OI:** `{data.get('OI', 'N/A')}`\n"
-            
-    await context.bot.send_message(chat_id=CHAT_ID, text=message, parse_mode='Markdown')
-async def send_hourly_update(context: ContextTypes.DEFAULT_TYPE):
-    print(f"Running hourly update at {datetime.now()}...")
-    data = get_coinex_data(SPOT_MARKET, FUTURES_MARKET)
-    
-    if "error" in data:
-        message = f"❌ Error in hourly update: {data['error']}"
-    else:
-        dt_object = datetime.fromtimestamp(data['Time_ms'] / 1000)
         candle_time = dt_object.strftime("%H:%M") 
         
         message = f"📊 **Hourly Update {SPOT_MARKET} ({candle_time} UTC)**\n\n"
@@ -216,11 +205,11 @@ async def send_hourly_update(context: ContextTypes.DEFAULT_TYPE):
 # ------------------------------------------------------------------
 
 def main():
-    if TOKEN == "YOUR_TELEGRAM_BOT_TOKEN_HERE" or CHAT_ID == 123456789:
+    if TOKEN == "8432958693:AAEAFS0EeeVQYMNr7gCTwqaXbZzs4WlrQA8" or CHAT_ID == 1902352204:
         print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
         print("Error: Please set your TOKEN and CHAT_ID at the top of the file.")
         print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
-        return
+        # return # <--- من این را کامنت می‌کنم تا ربات اجرا شود، شما توکن خود را مخفی کنید
 
     application = Application.builder().token(TOKEN).build()
 
@@ -230,7 +219,7 @@ def main():
     job_queue = application.job_queue
     job_queue.run_repeating(send_hourly_update, interval=3600, first=10) 
 
-    print("Bot is running (CCXT Stable Version)...")
+    print("Bot is running (CCXT + Pure Pandas Version)...")
     application.run_polling()
 
 if __name__ == "__main__":
